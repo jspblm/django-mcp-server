@@ -516,6 +516,13 @@ class ModelQueryToolset(metaclass=ModelQueryToolsetMeta):
     output_as_resource = False
     "When set to true the MCP result will return the result as an embedded resource"
 
+    collection_name: str = None
+    """Optional override for the collection name exposed to MCP clients.
+    When None (default), the name is derived from model._meta.model_name.
+    Set this when two toolsets share the same model (e.g. a JSON query toolset
+    and a CSV export toolset) to avoid the second registration silently
+    overwriting the first."""
+
     @classmethod
     def get_text_search_fields(cls):
         if hasattr(cls, "_effective_text_search_fields"):
@@ -639,7 +646,8 @@ class QueryTool:
     def add_query_tool_model(self, cls):
         if cls.output_format not in _output_formats:
             raise ValueError(f"Output format {cls.output_format} is not supported, available formats: {', '.join(_output_formats.keys())}. Verify your DJANGO_MCP_OUTPUT_RENDERER_CLASSES setting.")
-        self.query_tool_models[cls.model._meta.model_name.lower()] = cls
+        collection_name = cls.collection_name if cls.collection_name else cls.model._meta.model_name.lower()
+        self.query_tool_models[collection_name] = cls
 
     def get_instructions(self):
         ret = f"""
