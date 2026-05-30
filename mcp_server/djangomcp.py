@@ -14,6 +14,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import QuerySet
 from django.http import HttpResponse, HttpRequest
 from mcp.server import FastMCP
+from mcp.types import ToolAnnotations
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from rest_framework.mixins import CreateModelMixin, UpdateModelMixin, DestroyModelMixin, ListModelMixin
 from rest_framework.serializers import Serializer
@@ -28,6 +29,41 @@ logger = logging.getLogger(__name__)
 
 django_request_ctx = contextvars.ContextVar("django_request")
 
+
+
+def tool_meta(
+    title: str | None = None,
+    read_only: bool | None = None,
+    destructive: bool | None = None,
+    idempotent: bool | None = None,
+    open_world: bool | None = None,
+):
+    """
+    Decorator to attach MCP tool annotations and a human-readable title to
+    an MCPToolset method.
+
+    Usage:
+        class MyTools(MCPToolset):
+            @tool_meta(title="Search Records", read_only=True)
+            def search_records(self, query: str) -> list:
+                ...
+    """
+    def annotator(fn):
+        if title is not None:
+            fn.__dmcp_title = title
+        annotations_kwargs = {}
+        if read_only is not None:
+            annotations_kwargs["readOnlyHint"] = read_only
+        if destructive is not None:
+            annotations_kwargs["destructiveHint"] = destructive
+        if idempotent is not None:
+            annotations_kwargs["idempotentHint"] = idempotent
+        if open_world is not None:
+            annotations_kwargs["openWorldHint"] = open_world
+        if annotations_kwargs:
+            fn.__dmcp_annotations = ToolAnnotations(**annotations_kwargs)
+        return fn
+    return annotator
 
 
 def drf_serialize_output(serializer_class: type[Serializer]):
@@ -178,7 +214,9 @@ class DjangoMCP(FastMCP):
             self._tool_manager.add_tool(
                 fn=_get_server_instructions,
                 name="get_server_instructions",
-                description="Return MCP server instructions (if any). Always call first."
+                description="Return MCP server instructions (if any). Always call first.",
+                title="Get Server Instructions",
+                annotations=ToolAnnotations(readOnlyHint=True),
             )
 
     @property
@@ -248,6 +286,8 @@ class DjangoMCP(FastMCP):
             instructions=None,
             body_schema: dict | None = None,
             actions: dict | None = None,
+            title: str | None = None,
+            annotations: ToolAnnotations | None = None,
     ):
         """
         Function or Decorator to register a DRF CreateModelMixin view as a MCP Toolset.
@@ -268,7 +308,9 @@ class DjangoMCP(FastMCP):
         tool = self._tool_manager.add_tool(
             fn=_dumb_create,
             name=name or f"{view_class.__name__}_CreateTool",
-            description=instructions or view_class.__doc__
+            description=instructions or view_class.__doc__,
+            title=title,
+            annotations=annotations,
         )
         tool.fn = sync_to_async(_DRFCreateAPIViewCallerTool(self, view_class, actions=actions))
 
@@ -299,6 +341,8 @@ class DjangoMCP(FastMCP):
             name: str | None = None,
             instructions: str | None = None,
             actions: dict | None = None,
+            title: str | None = None,
+            annotations: ToolAnnotations | None = None,
     ):
         assert instructions or view_class.__doc__, "You need to provide instructions or the class must have a docstring"
 
@@ -308,7 +352,9 @@ class DjangoMCP(FastMCP):
         tool = self._tool_manager.add_tool(
             fn=_dumb_list,
             name=name or f"{view_class.__name__}_ListTool",
-            description=instructions or view_class.__doc__
+            description=instructions or view_class.__doc__,
+            title=title,
+            annotations=annotations,
         )
         tool.fn = sync_to_async(_DRFListAPIViewCallerTool(self, view_class, actions=actions))
 
@@ -319,6 +365,8 @@ class DjangoMCP(FastMCP):
             instructions: str | None = None,
             body_schema: dict | None = None,
             actions: dict | None = None,
+            title: str | None = None,
+            annotations: ToolAnnotations | None = None,
     ):
         """
         Function or Decorator to register a DRF CreateModelMixin view as a MCP Toolset.
@@ -340,7 +388,9 @@ class DjangoMCP(FastMCP):
         tool = self._tool_manager.add_tool(
             fn=_dumb_update,
             name=name or f"{view_class.__name__}_UpdateTool",
-            description=instructions or view_class.__doc__
+            description=instructions or view_class.__doc__,
+            title=title,
+            annotations=annotations,
         )
         tool.fn = sync_to_async(_DRFUpdateAPIViewCallerTool(self, view_class, actions=actions))
 
@@ -372,6 +422,8 @@ class DjangoMCP(FastMCP):
             name: str | None = None,
             instructions: str | None = None,
             actions: dict | None = None,
+            title: str | None = None,
+            annotations: ToolAnnotations | None = None,
     ):
         assert instructions or view_class.__doc__, "You need to provide instructions or the class must have a docstring"
 
@@ -381,7 +433,9 @@ class DjangoMCP(FastMCP):
         tool = self._tool_manager.add_tool(
             fn=_dumb_delete,
             name=name or f"{view_class.__name__}_DeleteTool",
-            description=instructions or view_class.__doc__
+            description=instructions or view_class.__doc__,
+            title=title,
+            annotations=annotations,
         )
         tool.fn = sync_to_async(_DRFDeleteAPIViewCallerTool(self, view_class, actions=actions))
 
@@ -437,16 +491,21 @@ class MCPToolset(metaclass=ToolsetMeta):
 
     def _add_tools_to(self, tool_manager):
         """
-        ADd tools to the manager
+        Add tools to the manager
         :param tool_manager:
         :return: list of tools added
         """
         ret = []
-        # ITerate all the methods whose name does not start with _ and register them with mcp_server.add_tool
+        # Iterate all the methods whose name does not start with _ and register them with mcp_server.add_tool
         for name, method in inspect.getmembers(self, predicate=inspect.ismethod):
             if not callable(method) or name.startswith("_"):
                 continue
-            tool = tool_manager.add_tool(sync_to_async(method))
+            underlying = inspect.unwrap(method)
+            tool = tool_manager.add_tool(
+                sync_to_async(method),
+                title=getattr(underlying, "__dmcp_title", None),
+                annotations=getattr(underlying, "__dmcp_annotations", None),
+            )
             if tool.context_kwarg is None:
                 forward_context = False
                 tool.context_kwarg = "_context"
@@ -649,6 +708,8 @@ def drf_publish_create_mcp_tool(
         server: DjangoMCP | None = None,
         body_schema: dict | None = None,
         actions: dict | None = None,
+        title: str | None = None,
+        annotations: ToolAnnotations | None = None,
 ):
     """
     Function or Decorator to register a DRF CreateModelMixin view as an MCP Toolset.
@@ -671,6 +732,8 @@ def drf_publish_create_mcp_tool(
             instructions=instructions,
             body_schema=body_schema,
             actions=actions,
+            title=title,
+            annotations=annotations,
         )
         return view_class
 
@@ -685,7 +748,10 @@ def drf_publish_list_mcp_tool(
         name: str | None = None,
         instructions: str | None = None,
         server: DjangoMCP | None = None,
-        actions: dict | None = None):
+        actions: dict | None = None,
+        title: str | None = None,
+        annotations: ToolAnnotations | None = None,
+):
     """
     Function or Decorator to register a DRF ListModelMixin view as an MCP Toolset.
 
@@ -703,6 +769,8 @@ def drf_publish_list_mcp_tool(
             name=name,
             instructions=instructions,
             actions=actions,
+            title=title,
+            annotations=annotations,
         )
         return view_class
 
@@ -719,6 +787,8 @@ def drf_publish_update_mcp_tool(
         server: DjangoMCP | None = None,
         body_schema: dict | None = None,
         actions: dict | None = None,
+        title: str | None = None,
+        annotations: ToolAnnotations | None = None,
 ):
     """
     Function or Decorator to register a DRF UpdateModelMixin view as an MCP Toolset.
@@ -740,6 +810,8 @@ def drf_publish_update_mcp_tool(
             instructions=instructions,
             body_schema=body_schema,
             actions=actions,
+            title=title,
+            annotations=annotations,
         )
         return view_class
 
@@ -755,6 +827,8 @@ def drf_publish_destroy_mcp_tool(
         instructions: str | None = None,
         server: DjangoMCP | None = None,
         actions: dict | None = None,
+        title: str | None = None,
+        annotations: ToolAnnotations | None = None,
 ):
     """
     Function or Decorator to register a DRF UpdateModelMixin view as an MCP Toolset.
@@ -773,6 +847,8 @@ def drf_publish_destroy_mcp_tool(
             name=name,
             instructions=instructions,
             actions=actions,
+            title=title,
+            annotations=annotations,
         )
         return view_class
 

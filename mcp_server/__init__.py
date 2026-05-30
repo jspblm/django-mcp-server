@@ -4,3 +4,5 @@ from .query_tool import ModelQueryToolset
 from .djangomcp import (drf_serialize_output, drf_publish_create_mcp_tool,
                         drf_publish_update_mcp_tool, drf_publish_destroy_mcp_tool,
                         drf_publish_list_mcp_tool)
+from .djangomcp import tool_meta
+from mcp.types import ToolAnnotations

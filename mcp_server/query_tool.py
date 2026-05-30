@@ -12,7 +12,7 @@ from django.db.models import Q, QuerySet, Count, Sum, Model
 from django.db.models import CharField, TextField
 from django.db.models import Avg, Max, Min
 from django.utils.module_loading import import_string
-from mcp.types import EmbeddedResource, TextResourceContents, BlobResourceContents, TextContent
+from mcp.types import EmbeddedResource, TextResourceContents, BlobResourceContents, TextContent, ToolAnnotations
 from rest_framework.renderers import BaseRenderer
 
 logger = logging.getLogger(__name__)
@@ -692,10 +692,13 @@ Documents conform the following JSON Schema
 
         name = "query_data_collections"
 
+        query_tool_title = getattr(settings, "DJANGO_MCP_QUERY_TOOL_TITLE", "Query Data Collections")
         tool = tool_manager.add_tool(
             fn=sync_to_async(_dumb_query),
             name=name,
-            description=self.get_instructions()
+            description=self.get_instructions(),
+            title=query_tool_title,
+            annotations=ToolAnnotations(readOnlyHint=True),
         )
 
         tool.context_kwarg = "_context"
