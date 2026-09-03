@@ -1,3 +1,4 @@
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -28,6 +29,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 django_request_ctx = contextvars.ContextVar("django_request")
+
+
+@contextlib.contextmanager
+def django_request_context(request):
+    """
+    Bind ``request`` to the MCP request context for the duration of the block.
+
+    The context variable is normally set by :func:`_call_starlette_handler` when a
+    request arrives over HTTP. Callers driving toolsets in-process -- no HTTP, no
+    JSON-RPC -- must set it themselves, because toolset methods read ``self.request``.
+
+    ``request`` is required and may not be ``None``. The read side falls back to an
+    empty ``SimpleNamespace``, so a missing request would otherwise surface as an
+    opaque ``AttributeError`` inside ``get_queryset()`` instead of failing here.
+    """
+    if request is None:
+        raise ValueError("django_request_context() requires a request object")
+    token = django_request_ctx.set(request)
+    try:
+        yield request
+    finally:
+        django_request_ctx.reset(token)
 
 
 
@@ -275,6 +298,52 @@ class DjangoMCP(FastMCP):
         else:
             inst = inst.strip() + "\n\n" + new_instructions.strip()
         self._mcp_server.instructions = inst
+
+    def list_tool_specs(self):
+        """
+        Return the registered tools as plain dicts, without going through MCP.
+
+        Each entry is ``{"name", "title", "description", "input_schema", "annotations"}``.
+        ``input_schema`` is a JSON Schema and maps directly onto the tool-definition
+        format expected by LLM provider APIs (Bedrock ``toolConfig``, Anthropic
+        ``tools``, OpenAI ``functions``).
+
+        Sort the result before sending it to a provider if you rely on prompt caching:
+        cache keys are an exact prefix match and tool definitions render first.
+        """
+        return [
+            {
+                "name": tool.name,
+                "title": tool.title,
+                "description": tool.description,
+                "input_schema": tool.parameters,
+                "annotations": tool.annotations,
+            }
+            for tool in self._tool_manager.list_tools()
+        ]
+
+    async def call_tool_in_process(
+        self, name, arguments, request, context=None, convert_result=False
+    ):
+        """
+        Invoke a registered tool directly, bypassing HTTP and the JSON-RPC layer.
+
+        Intended for a host application that already knows who the caller is and does
+        not need MCP's transport or authorization -- an in-app assistant calling its
+        own toolsets, for example.
+
+        :param name: registered tool name, as returned by :meth:`list_tool_specs`.
+        :param arguments: tool arguments, validated against the tool's input schema.
+        :param request: the object toolsets see as ``self.request``. Required; it must
+                        carry whatever attributes the toolsets read.
+        :param context: value toolsets see as ``self.context``. ``None`` is correct for
+                        toolsets that do not declare a ``Context`` parameter.
+        :param convert_result: return MCP content blocks instead of the raw return value.
+        """
+        with django_request_context(request):
+            return await self._tool_manager.call_tool(
+                name, arguments, context=context, convert_result=convert_result
+            )
 
     def register_mcptoolset(self, toolset):
         return toolset._add_tools_to(self._tool_manager)
