@@ -97,6 +97,33 @@ class CityTool(ModelQueryToolset):
 
 ```
 
+#### Restricting what a collection publishes
+
+By default a `ModelQueryToolset` publishes every field of its model. Use `fields` to list what
+the collection exposes, or `exclude_fields` to remove a few from it:
+
+```python
+class BirdQueryTool(ModelQueryToolset):
+    model = Bird
+    fields = ["id", "species", "count"]   # `internal_notes` is not published
+
+
+class LocationTool(ModelQueryToolset):
+    model = Location
+    exclude_fields = ["owner_email"]
+```
+
+Both declarations are enforced, not merely advertised: a field the collection does not expose is
+absent from every result, and naming it in `$match`, `$sort`, `$project`, `$group` or as a `$lookup`
+`localField` is rejected. Reaching a model through a `$lookup` applies the policy of the collection
+that publishes it, so a join cannot return more than querying that collection directly would.
+
+This matters most for the fields that do not exist yet: with a `fields` list in place, a column added
+to the model later stays invisible to the LLM until someone deliberately adds it to that list.
+
+A collection that declares neither attribute keeps publishing the whole model, including columns
+added to it in the future.
+
 Or create a sub class of `MCPToolset` to publish generic methods (private _ methods are not published) 
 
 Example:

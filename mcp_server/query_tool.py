@@ -121,9 +121,96 @@ def generate_json_schema(model, fields=None, exclude=None):
     return schema
 
 
+class FieldPolicy:
+    """
+    The set of fields a collection exposes, and the enforcement of that set.
+
+    `ModelQueryToolset.fields` and `ModelQueryToolset.exclude_fields` shape the JSON
+    schema advertised to the model and narrow full text search, but on their own they
+    do not constrain a query: the pipeline ends in a bare `queryset.values()`, which
+    projects every concrete field of the model, and a `$project` stage lets the client
+    name any field it likes. A field policy makes those two declarations load-bearing,
+    so that a column added to a model later cannot become visible to the model without
+    an explicit edit to the collection that publishes it.
+
+    A policy is built only for a collection that declares something. One that declares
+    neither `fields` nor `exclude_fields` has no policy and behaves exactly as before:
+    it publishes the whole model, which is what it asked for.
+    """
+
+    def __init__(self, model, projection, allowed, exposed, related_resolver=None):
+        self.model = model
+        #: Columns a bare `values()` projects, in model field order.
+        self.projection = projection
+        #: Names a client may reference in a stage. Holds both spellings of a relation
+        #: (`location` and `location_id`) and `pk`, which is what `_id` translates to.
+        self.allowed = allowed
+        #: Declared field names, for error messages.
+        self.exposed = exposed
+        self._related_resolver = related_resolver
+
+    @classmethod
+    def for_model(cls, model, fields=None, exclude=None, related_resolver=None):
+        """
+        Build the policy of a collection, or return None when it declares nothing.
+
+        Only concrete columns are projected, and they are addressed by `attname` in
+        model field order, so the rows a collection returns stay identical to the
+        unrestricted output minus the fields it did not declare - including the order
+        of the columns a CSV export renders. Many-to-many and reverse relations are
+        kept out of the projection, since a bare `values()` never returned them and
+        projecting one would multiply rows through a join, but they remain
+        referenceable, which is how they behave with no policy at all.
+        """
+        exclude = set(exclude or ())
+        if not fields and not exclude:
+            return None
+
+        declared = set(fields) if fields else None
+        allowed = {"pk"}
+        exposed = []
+        for field in model._meta.get_fields():
+            name = field.name
+            attname = getattr(field, "attname", name)
+            if name in exclude or attname in exclude:
+                continue
+            if declared is not None and name not in declared and attname not in declared:
+                continue
+            allowed.add(name)
+            allowed.add(attname)
+            exposed.append(name)
+
+        projection = tuple(f.attname for f in model._meta.concrete_fields if f.name in allowed)
+        # A declaration leaving no concrete column would fall through to a bare
+        # values() and publish the whole model, so pin it to the identifier instead.
+        return cls(model, projection or (model._meta.pk.attname,), frozenset(allowed),
+                   tuple(sorted(exposed)), related_resolver)
+
+    def for_related(self, model):
+        """Policy of the collection publishing *model*, when there is one."""
+        return self._related_resolver(model) if self._related_resolver is not None else None
+
+    def check(self, name, reference=None):
+        """Raise ValueError unless *name* is a field this collection exposes."""
+        if name in self.allowed:
+            return
+        raise ValueError(
+            f"Unknown field '{reference or name}' in collection '{self.model._meta.model_name}' : "
+            f"exposed fields are {', '.join(self.exposed)}. Please review the collection schema.")
+
+
+def _check_field(field_policy, name, reference=None):
+    """Validate a client supplied field name against a policy, when there is one."""
+    if field_policy is not None:
+        field_policy.check(name, reference)
+
 
 PIPELINE_DSL_SPEC="""
 The syntax to query is a subset of MangoDB aggregation pipeline JSON with support of following stages : 
+
+Every field you name - in $match, $sort, $project, $group or as a $lookup localField - must appear in the
+JSON Schema of the collection you are querying, or in the schema of the collection you reached through a
+$lookup alias. Naming any other field is an error, not a way to discover more data.
 
 1. $lookup: Joins another collection :.
   - "from" must refer to a model name listed in ref in the schema (if defined).
@@ -150,7 +237,8 @@ All other stages NOT SUPPORTED : $addFields, $set, $unset, $unwind ...
 
 def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
                            allowed_models: list = None, extended_operators: list = None,
-                           text_search_fields: list | str = '*'):
+                           text_search_fields: list | str = '*',
+                           field_policy: 'FieldPolicy' = None):
     """
     Apply a JSON-like query to a Django QuerySet using a subset of MangoDB aggregation pipeline syntax.
     see pipeline_dsl_spec() for details.
@@ -159,6 +247,9 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
     :param allowed_models: List of allowed models for $lookup stages. If None, all models are allowed. Can be the string name or the Model class.
     :param extended_operators: List of Queryset API lookups to support as exetended operators. this interprets {"<field>":{"$<op>": value} as Q({field}__{op}=value)
     :param text_search_fields: List of field names to apply `$text` full-text search to. Use "*" to apply to all CharField and TextField fields of the model. Required if `$text` is used.
+    :param field_policy: The FieldPolicy of the collection being queried, restricting which fields the
+        result may contain and which field names the pipeline may reference. If None, every field of the
+        model is exposed, which is the behaviour of a collection that declares no `fields`/`exclude_fields`.
     :return: an iterable (eventually the queryset) of JSON results.
     """
 
@@ -179,13 +270,17 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
     for stage in pipeline:
         if "$lookup" in stage:
             lookup = stage["$lookup"]
-            _validate_lookup(model, lookup, allowed_models, lookup_alias_map)
+            related_model = _validate_lookup(model, lookup, allowed_models, lookup_alias_map)
             as_field = lookup["as"]
-            local_field = _translate_field(lookup["localField"], lookup_alias_map)
+            local_field = _translate_field(lookup["localField"], lookup_alias_map, field_policy)
             foreign_field = lookup["foreignField"]
             lookup_alias_map[as_field] = {
                 "prefix": local_field.replace("_id", ""),
-                "foreign_field": foreign_field
+                "foreign_field": foreign_field,
+                "local_field": local_field,
+                # The joined collection keeps its own declaration: without this a $lookup
+                # would be a way around the related collection's field policy.
+                "policy": field_policy.for_related(related_model) if field_policy is not None else None
             }
 
     # Second pass: Apply rest
@@ -203,10 +298,12 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
                 del match_stage["$text"]
                 q = _build_text_search_q(search_value, text_search_fields)
                 if match_stage:
-                    q &= _parse_match(match_stage, extended_operators, lookup_alias_map, text_search_fields)
+                    q &= _parse_match(match_stage, extended_operators, lookup_alias_map, text_search_fields,
+                                      field_policy)
                 queryset = queryset.filter(q)
             else:
-                queryset = queryset.filter(_parse_match(stage["$match"], extended_operators, lookup_alias_map, text_search_fields=[]))
+                queryset = queryset.filter(_parse_match(stage["$match"], extended_operators, lookup_alias_map,
+                                                        text_search_fields=[], field_policy=field_policy))
 
         elif "$search" in stage:
             search = stage["$search"]
@@ -224,6 +321,7 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
         elif "$sort" in stage:
             order = []
             for field, direction in stage["$sort"].items():
+                field = _translate_field(field, lookup_alias_map, field_policy)
                 order.append(field if direction == 1 else f"-{field}")
             queryset = queryset.order_by(*order)
 
@@ -237,7 +335,8 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
             if any("$group" in s for s in pipeline[i+1:]):
                 raise ValueError("$project cannot appear when pipeline contains $group :"
                                  " please review pipeline syntax constriants.")
-            projection_fields, projection_mapping = _interpret_projection(stage["$project"], lookup_alias_map)
+            projection_fields, projection_mapping = _interpret_projection(stage["$project"], lookup_alias_map,
+                                                                          field_policy)
 
         elif "$group" in stage:
             if i != len(pipeline) - 1:
@@ -258,22 +357,22 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
                     if arg == 1:
                         annotations[key] = Count("id")
                     elif isinstance(arg, str) and arg.startswith("$"):
-                        annotations[key] = Sum(_translate_field(arg[1:], lookup_alias_map))
+                        annotations[key] = Sum(_translate_field(arg[1:], lookup_alias_map, field_policy))
                     else:
                         raise ValueError("$sum only supports 1 or field references.")
                 elif op == "$avg":
                     if isinstance(arg, str) and arg.startswith("$"):
-                        annotations[key] = Avg(_translate_field(arg[1:], lookup_alias_map))
+                        annotations[key] = Avg(_translate_field(arg[1:], lookup_alias_map, field_policy))
                     else:
                         raise ValueError("$avg requires a field reference.")
                 elif op == "$min":
                     if isinstance(arg, str) and arg.startswith("$"):
-                        annotations[key] = Min(_translate_field(arg[1:], lookup_alias_map))
+                        annotations[key] = Min(_translate_field(arg[1:], lookup_alias_map, field_policy))
                     else:
                         raise ValueError("$min requires a field reference.")
                 elif op == "$max":
                     if isinstance(arg, str) and arg.startswith("$"):
-                        annotations[key] = Max(_translate_field(arg[1:], lookup_alias_map))
+                        annotations[key] = Max(_translate_field(arg[1:], lookup_alias_map, field_policy))
                     else:
                         raise ValueError("$max requires a field reference.")
 
@@ -281,7 +380,7 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
                     if arg == 1:
                         annotations[key] = Count("id")
                     elif isinstance(arg, str) and arg.startswith("$"):
-                        annotations[key] = Count(_translate_field(arg[1:], lookup_alias_map))
+                        annotations[key] = Count(_translate_field(arg[1:], lookup_alias_map, field_policy))
                     else:
                         raise ValueError("$count only supports value 1 or a field reference.")
                 else:
@@ -290,7 +389,7 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
             if group_id is None:
                 return [queryset.aggregate(**annotations)]
             elif isinstance(group_id, str) and group_id.startswith("$"):
-                group_field = _translate_field(group_id[1:], lookup_alias_map)
+                group_field = _translate_field(group_id[1:], lookup_alias_map, field_policy)
                 mapping = dict((k,k) for k in group.keys() if k != "_id")
                 mapping[group_id[1:]] = group_field
 
@@ -301,7 +400,7 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
                 for key, formula in group_id.items():
                     if not isinstance(formula, str) or not formula.startswith("$"):
                         raise ValueError(f"_id in $group only supports null, string or one level object: value of {key} must be a string reference to field like $<field>.")
-                    group_field = _translate_field(formula[1:], lookup_alias_map)
+                    group_field = _translate_field(formula[1:], lookup_alias_map, field_policy)
                     mapping["_id."+key] = group_field
                     group_fields.add(group_field)
                 return _postprocess_projection(queryset.values(*group_fields).annotate(**annotations), mapping)
@@ -321,10 +420,15 @@ def apply_json_mango_query(queryset: QuerySet, pipeline: list[dict],
         queryset = queryset.values(*projection_fields)
         return _postprocess_projection(queryset, projection_mapping)
 
+    # values() with no argument projects every concrete field of the model, so a
+    # collection that declared its fields has to name them here.
+    if field_policy is not None:
+        return _postprocess_projection(queryset.values(*field_policy.projection), None)
+
     return _postprocess_projection(queryset.values(), None)
 
 
-def _interpret_projection(projection, lookup_map):
+def _interpret_projection(projection, lookup_map, field_policy=None):
     fields = []
     mapping = {}
     for output_field, spec in projection.items():
@@ -332,12 +436,12 @@ def _interpret_projection(projection, lookup_map):
             path = spec[1:]
             if path == "_id":
                 path = "pk"
-            internal_field = _translate_field(path, lookup_map)
+            internal_field = _translate_field(path, lookup_map, field_policy)
             fields.append(internal_field)
             mapping[output_field] = internal_field
         elif spec:
             path = output_field if output_field != "_id" else "pk"
-            internal_field = _translate_field(path, lookup_map)
+            internal_field = _translate_field(path, lookup_map, field_policy)
             fields.append(internal_field)
             mapping[output_field] = internal_field
     return fields, mapping
@@ -392,6 +496,8 @@ def _validate_lookup(model, lookup, allowed_models, lookup_map):
     if foreign_field_name != related_model._meta.pk.name and foreign_field_name != "_id" and foreign_field_name != "pk":
         raise ValueError(f"Invalid foreignField '{lookup['foreignField']}': please review supported pipeline syntax and  schemas for {base_model._meta.model_name}.")
 
+    return related_model
+
 
 def _resolve_model_from_path(model, field_path, lookup_map):
     parts = field_path.split("__")
@@ -408,17 +514,20 @@ def _resolve_model_from_path(model, field_path, lookup_map):
     return current_model, parts[-1]
 
 
-def _parse_match(match, extended_operators, lookup_map, text_search_fields=None):
+def _parse_match(match, extended_operators, lookup_map, text_search_fields=None, field_policy=None):
     if "$and" in match:
-        return Q(*[_parse_match(cond, extended_operators, lookup_map) for cond in match["$and"]])
+        return Q(*[_parse_match(cond, extended_operators, lookup_map, field_policy=field_policy)
+                   for cond in match["$and"]])
     if "$or" in match:
-        return Q(*[_parse_match(cond, extended_operators, lookup_map) for cond in match["$or"]], _connector=Q.OR)
+        return Q(*[_parse_match(cond, extended_operators, lookup_map, field_policy=field_policy)
+                   for cond in match["$or"]], _connector=Q.OR)
     if "$nor" in match:
-        return ~Q(*[_parse_match(cond, extended_operators, lookup_map) for cond in match["$nor"]], _connector=Q.OR)
+        return ~Q(*[_parse_match(cond, extended_operators, lookup_map, field_policy=field_policy)
+                    for cond in match["$nor"]], _connector=Q.OR)
 
     q = Q()
     for field, condition in match.items():
-        field = _translate_field(field, lookup_map)
+        field = _translate_field(field, lookup_map, field_policy)
 
         if isinstance(condition, dict):
             for op, value in condition.items():
@@ -452,15 +561,22 @@ def _parse_match(match, extended_operators, lookup_map, text_search_fields=None)
     return q
 
 
-def _translate_field(field, lookup_map):
+def _translate_field(field, lookup_map, field_policy=None):
     if field == "_id":
+        _check_field(field_policy, "pk", field)
         return "pk"
     if "." in field:
         alias, rest = field.split(".", 1)
         if alias in lookup_map:
-            return f"{lookup_map[alias]['prefix']}__{rest}"
+            info = lookup_map[alias]
+            # The relation being traversed must be exposed by this collection, and the
+            # field being reached must be exposed by the one that publishes it.
+            _check_field(field_policy, info.get("local_field", info["prefix"]), field)
+            _check_field(info.get("policy"), "pk" if rest == "_id" else rest, field)
+            return f"{info['prefix']}__{rest}"
         else:
             raise ValueError(f"Unknown lookup alias '{alias}', ensure it appears in the 'as' field of a previous $lookup")
+    _check_field(field_policy, field, field)
     return field
 
 
@@ -536,6 +652,13 @@ class ModelQueryToolset(metaclass=ModelQueryToolsetMeta):
         else:
             cls._effective_text_search_fields = set(f.name for f in cls.model._meta.get_fields() if f.name in cls.fields and
                                                     isinstance(f, (CharField, TextField)) and f.concrete and not f.is_relation)
+        # A field the collection does not expose must not be searchable either: matching
+        # on it reveals its content a keyword at a time. This also drops a field named in
+        # `search_fields` but removed by `exclude_fields`, which is a contradiction.
+        policy = cls.get_field_policy()
+        if policy is not None:
+            cls._effective_text_search_fields = {f for f in cls._effective_text_search_fields
+                                                 if f in policy.allowed}
         if not cls._effective_text_search_fields:
             logger.debug(f"Full text search disabled for {cls.model}: no search fields resolved")
         else:
@@ -567,11 +690,48 @@ class ModelQueryToolset(metaclass=ModelQueryToolsetMeta):
             )
         return cls._effective_excluded_fields
 
+    @classmethod
+    def get_field_policy(cls):
+        """
+        The FieldPolicy enforcing this collection's `fields` and `exclude_fields`, or None
+        when it declares neither and therefore publishes the whole model.
+
+        The automatic exclusion of relations to unpublished collections (see
+        get_excluded_fields) does not narrow the policy: it exists so that $lookup only
+        targets published collections, and dropping those columns from the result would
+        silently discard fields the collection explicitly declared.
+        """
+        # Looked up in __dict__ rather than with hasattr: a subclass narrowing `fields`
+        # must not inherit the cached policy of the class it refines.
+        if "_effective_field_policy" not in cls.__dict__:
+            cls._effective_field_policy = FieldPolicy.for_model(
+                cls.model, fields=cls.fields, exclude=cls.exclude_fields,
+                related_resolver=cls._get_related_field_policy)
+        return cls._effective_field_policy
+
+    @classmethod
+    def _get_related_field_policy(cls, model):
+        """
+        The policy of the collection publishing *model* on the same server.
+
+        When several collections publish the same model - a JSON one and a CSV export,
+        say - the most restrictive of them applies, so that reaching a model through a
+        $lookup never exposes more than querying it directly would.
+        """
+        policies = [c.get_field_policy() for c in ModelQueryToolsetMeta.registry.values()
+                    if c.model is model and c.mcp_server == cls.mcp_server]
+        if not policies or any(p is None for p in policies):
+            return None
+        return min(policies, key=lambda p: len(p.allowed))
+
     def get_queryset(self) -> QuerySet:
         """
         Returns the queryset to use for this toolset. This method can be overridden to filter the queryset
         based on the request or other parameters, the request is available in self.request and the MCP Server
         context in self.context
+
+        The field policy is applied by the query executor on top of whatever this returns,
+        so an override cannot accidentally widen what the collection exposes.
         """
         return self.model._default_manager.all()
 
@@ -596,7 +756,8 @@ class _QueryExecutor:
         ret = list(apply_json_mango_query(qs, search_pipeline,
                                            text_search_fields=instance.get_text_search_fields(),
                                            allowed_models=instance.get_published_models(),
-                                           extended_operators=instance.extra_filters))
+                                           extended_operators=instance.extra_filters,
+                                           field_policy=instance.get_field_policy()))
 
         if not ret:
             if instance.output_as_resource:
